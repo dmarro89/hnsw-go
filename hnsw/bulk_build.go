@@ -189,14 +189,15 @@ func (h *HNSW) BuildParallel(vectors [][]float32, cfg BulkBuildConfig) error {
 	}
 
 	start := 0
-	previousScratch := make([]int, 0, max(h.Mmax, h.Mmax0)+1)
+	// Only the serial apply phase uses this snapshot. Reuse it across all batches.
+	var pruneSnapshot []int
 	if h.EntryPoint == nil {
 		first := insertionProposal{
 			id:        nextID,
 			level:     levels[0],
 			neighbors: make([][]int, levels[0]+1),
 		}
-		previousScratch = h.applyInsertionProposalScratch(vectors[0], first, previousScratch)
+		pruneSnapshot = h.applyInsertionProposal(vectors[0], first, pruneSnapshot)
 		nextID++
 		start = 1
 	}
@@ -224,7 +225,7 @@ func (h *HNSW) BuildParallel(vectors [][]float32, cfg BulkBuildConfig) error {
 		batchLevels := levels[batchStart:batchEnd]
 		proposals := workers.compute(snapshotNodes, snapshotEntry, batchVectors, batchLevels, nextID)
 		for i, proposal := range proposals {
-			previousScratch = h.applyInsertionProposalScratch(batchVectors[i], proposal, previousScratch)
+			pruneSnapshot = h.applyInsertionProposal(batchVectors[i], proposal, pruneSnapshot)
 		}
 		nextID += len(batchVectors)
 	}
@@ -281,12 +282,12 @@ func (h *HNSW) computeInsertionProposal(
 	return proposal, searchResultsBuf, entryPointsBuf
 }
 
-func (h *HNSW) applyInsertionProposal(vector []float32, proposal insertionProposal) {
+func (h *HNSW) applyInsertionProposal(vector []float32, proposal insertionProposal, pruneSnapshot []int) []int {
 	newNode := h.appendNode(proposal.id, vector, proposal.level)
 
 	if h.EntryPoint == nil {
 		h.EntryPoint = newNode
-		return
+		return pruneSnapshot
 	}
 
 	for level := min(proposal.level, len(proposal.neighbors)-1); level >= 0; level-- {
@@ -294,15 +295,16 @@ func (h *HNSW) applyInsertionProposal(vector []float32, proposal insertionPropos
 		if level == 0 {
 			maxConn = h.Mmax0
 		}
-		h.updateBidirectionalConnectionsBuilder(newNode, proposal.neighbors[level], level, maxConn)
+		pruneSnapshot = h.updateBidirectionalConnectionsBuilder(newNode, proposal.neighbors[level], level, maxConn, pruneSnapshot)
 	}
 
 	if proposal.level > h.EntryPoint.Level {
 		h.EntryPoint = newNode
 	}
+	return pruneSnapshot
 }
 
-func (h *HNSW) updateBidirectionalConnectionsBuilder(q *structs.Node, neighbors []int, level int, maxConn int) {
+func (h *HNSW) updateBidirectionalConnectionsBuilder(q *structs.Node, neighbors []int, level, maxConn int, pruneSnapshot []int) []int {
 	q.Neighbors[level] = q.Neighbors[level][:0]
 
 	for _, neighborID := range neighbors {
@@ -324,13 +326,13 @@ func (h *HNSW) updateBidirectionalConnectionsBuilder(q *structs.Node, neighbors 
 			}
 			accepted = true
 		} else {
-			previous := append([]int(nil), neighbor.Neighbors[level]...)
+			pruneSnapshot = append(pruneSnapshot[:0], neighbor.Neighbors[level]...)
 			candidates := h.selectClosestNeighborIDs(neighbor, neighbor.Neighbors[level], q.ID, maxConn)
 			neighbor.Neighbors[level] = neighbor.Neighbors[level][:len(candidates)]
 			copy(neighbor.Neighbors[level], candidates)
 			accepted = containsNeighborID(neighbor.Neighbors[level], q.ID)
 
-			for _, droppedID := range previous {
+			for _, droppedID := range pruneSnapshot {
 				if containsNeighborID(neighbor.Neighbors[level], droppedID) {
 					continue
 				}
@@ -346,6 +348,7 @@ func (h *HNSW) updateBidirectionalConnectionsBuilder(q *structs.Node, neighbors 
 			q.Neighbors[level] = append(q.Neighbors[level], neighborID)
 		}
 	}
+	return pruneSnapshot
 }
 
 func itoa(n int) string {
