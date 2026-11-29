@@ -135,8 +135,8 @@ func (h *HNSW) greedySearchLayerArena(query []float32, entry *structs.Node, leve
 }
 
 func (h *HNSW) searchLayerArena(query []float32, entries []int, ef, level int, dst []int, arena []float32, dim int) []int {
-	h.visitStamp++
-	stamp := h.visitStamp
+	stamp := advanceVisitStamp(h.visitStamp, h.visitedIDs)
+	h.visitStamp = stamp
 	pool := h.ensureHeapPool()
 	candidates := pool.GetMinHeap()
 	defer pool.PutMinHeap(candidates)
@@ -195,7 +195,7 @@ func (h *HNSW) searchLayerArena(query []float32, entries []int, ef, level int, d
 	return dst
 }
 
-func (h *HNSW) markVisitedArena(id, stamp int) bool {
+func (h *HNSW) markVisitedArena(id int, stamp uint32) bool {
 	if id >= len(h.visitedIDs) {
 		h.ensureVisitedCapacity(id)
 	}
