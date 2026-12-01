@@ -2,6 +2,7 @@ package hnsw
 
 import (
 	"errors"
+	"reflect"
 	"runtime"
 	"sync"
 
@@ -56,7 +57,7 @@ type proposalWorkerPool struct {
 	wg      sync.WaitGroup
 }
 
-func newProposalWorkerPool(h *HNSW, workers, batchSize, efConstruction, initialVisited int) *proposalWorkerPool {
+func newProposalWorkerPool(h *HNSW, workers, batchSize, efConstruction, initialVisited int, diversify bool) *proposalWorkerPool {
 	pool := &proposalWorkerPool{
 		jobs:    make(chan proposalJob, batchSize),
 		results: make(chan proposalResult, batchSize),
@@ -82,6 +83,7 @@ func newProposalWorkerPool(h *HNSW, workers, batchSize, efConstruction, initialV
 					ctx,
 					searchResultsBuf,
 					entryPointsBuf,
+					diversify,
 				)
 				searchResultsBuf = nextResultsBuf
 				entryPointsBuf = nextEntryPointsBuf
@@ -180,6 +182,10 @@ func (h *HNSW) BuildParallel(vectors [][]float32, cfg BulkBuildConfig) error {
 	}
 
 	nextID := len(h.Nodes)
+	diversify := false
+	if nextID == 0 && reflect.ValueOf(h.DistanceFunc).Pointer() == euclideanDistancePC {
+		_, diversify = uniformVectorDimension(vectors)
+	}
 	h.ensureNodeCapacity(nextID + len(vectors))
 	h.ensureVisitedCapacity(nextID + len(vectors) - 1)
 
@@ -197,7 +203,7 @@ func (h *HNSW) BuildParallel(vectors [][]float32, cfg BulkBuildConfig) error {
 			level:     levels[0],
 			neighbors: make([][]int, levels[0]+1),
 		}
-		pruneSnapshot = h.applyInsertionProposal(vectors[0], first, pruneSnapshot)
+		pruneSnapshot = h.applyInsertionProposal(vectors[0], first, pruneSnapshot, diversify)
 		nextID++
 		start = 1
 	}
@@ -213,6 +219,7 @@ func (h *HNSW) BuildParallel(vectors [][]float32, cfg BulkBuildConfig) error {
 		cfg.BatchSize,
 		cfg.EfConstruction,
 		max(len(h.Nodes), cfg.EfConstruction),
+		diversify,
 	)
 	defer workers.close()
 
@@ -225,7 +232,7 @@ func (h *HNSW) BuildParallel(vectors [][]float32, cfg BulkBuildConfig) error {
 		batchLevels := levels[batchStart:batchEnd]
 		proposals := workers.compute(snapshotNodes, snapshotEntry, batchVectors, batchLevels, nextID)
 		for i, proposal := range proposals {
-			pruneSnapshot = h.applyInsertionProposal(batchVectors[i], proposal, pruneSnapshot)
+			pruneSnapshot = h.applyInsertionProposal(batchVectors[i], proposal, pruneSnapshot, diversify)
 		}
 		nextID += len(batchVectors)
 	}
@@ -240,6 +247,7 @@ func (h *HNSW) computeInsertionProposal(
 	id, level, efConstruction int,
 	ctx *searchContext,
 	searchResultsBuf, entryPointsBuf []int,
+	diversify bool,
 ) (insertionProposal, []int, []int) {
 	proposal := insertionProposal{
 		id:        id,
@@ -269,7 +277,12 @@ func (h *HNSW) computeInsertionProposal(
 		nearest := searchLayerWithEntriesBufferContext(ctx, snapshotNodes, h.DistanceFunc, vector, entryPointsBuf, efConstruction, lc, searchResultsBuf)
 		neighborCount := min(len(nearest), h.M)
 		if neighborCount > 0 {
-			proposal.neighbors[lc] = append(proposal.neighbors[lc][:0], nearest[:neighborCount]...)
+			if diversify {
+				dst := make([]int, 0, neighborCount)
+				proposal.neighbors[lc] = selectDiverseNeighborIDs(dst, vector, snapshotNodes, nearest, h.M)
+			} else {
+				proposal.neighbors[lc] = append(proposal.neighbors[lc][:0], nearest[:neighborCount]...)
+			}
 			entryPointsBuf = append(entryPointsBuf[:0], nearest...)
 			searchResultsBuf = nearest[:0]
 		} else {
@@ -282,7 +295,7 @@ func (h *HNSW) computeInsertionProposal(
 	return proposal, searchResultsBuf, entryPointsBuf
 }
 
-func (h *HNSW) applyInsertionProposal(vector []float32, proposal insertionProposal, pruneSnapshot []int) []int {
+func (h *HNSW) applyInsertionProposal(vector []float32, proposal insertionProposal, pruneSnapshot []int, diversify bool) []int {
 	newNode := h.appendNode(proposal.id, vector, proposal.level)
 
 	if h.EntryPoint == nil {
@@ -295,7 +308,7 @@ func (h *HNSW) applyInsertionProposal(vector []float32, proposal insertionPropos
 		if level == 0 {
 			maxConn = h.Mmax0
 		}
-		pruneSnapshot = h.updateBidirectionalConnectionsBuilder(newNode, proposal.neighbors[level], level, maxConn, pruneSnapshot)
+		pruneSnapshot = h.updateBidirectionalConnectionsBuilder(newNode, proposal.neighbors[level], level, maxConn, pruneSnapshot, diversify)
 	}
 
 	if proposal.level > h.EntryPoint.Level {
@@ -304,7 +317,7 @@ func (h *HNSW) applyInsertionProposal(vector []float32, proposal insertionPropos
 	return pruneSnapshot
 }
 
-func (h *HNSW) updateBidirectionalConnectionsBuilder(q *structs.Node, neighbors []int, level, maxConn int, pruneSnapshot []int) []int {
+func (h *HNSW) updateBidirectionalConnectionsBuilder(q *structs.Node, neighbors []int, level, maxConn int, pruneSnapshot []int, diversify bool) []int {
 	q.Neighbors[level] = q.Neighbors[level][:0]
 
 	for _, neighborID := range neighbors {
@@ -327,7 +340,14 @@ func (h *HNSW) updateBidirectionalConnectionsBuilder(q *structs.Node, neighbors 
 			accepted = true
 		} else {
 			pruneSnapshot = append(pruneSnapshot[:0], neighbor.Neighbors[level]...)
-			candidates := h.selectClosestNeighborIDs(neighbor, neighbor.Neighbors[level], q.ID, maxConn)
+			candidateLimit := maxConn
+			if diversify {
+				candidateLimit = len(pruneSnapshot) + 1
+			}
+			candidates := h.selectClosestNeighborIDs(neighbor, pruneSnapshot, q.ID, candidateLimit)
+			if diversify {
+				candidates = selectDiverseNeighborIDs(candidates[:0], neighbor.Vector, h.Nodes, candidates, maxConn)
+			}
 			neighbor.Neighbors[level] = neighbor.Neighbors[level][:len(candidates)]
 			copy(neighbor.Neighbors[level], candidates)
 			accepted = containsNeighborID(neighbor.Neighbors[level], q.ID)
@@ -349,6 +369,31 @@ func (h *HNSW) updateBidirectionalConnectionsBuilder(q *structs.Node, neighbors 
 		}
 	}
 	return pruneSnapshot
+}
+
+// selectDiverseNeighborIDs considers candidates in ascending distance from
+// center. A candidate is redundant if it is closer to an already selected
+// neighbor than to center. dst may reuse the beginning of ordered.
+func selectDiverseNeighborIDs(dst []int, center []float32, nodes []*structs.Node, ordered []int, limit int) []int {
+	if len(ordered) <= limit {
+		return append(dst, ordered...)
+	}
+
+nextCandidate:
+	for _, id := range ordered {
+		vector := nodes[id].Vector
+		distanceToCenter := EuclideanDistance(center, vector)
+		for _, selectedID := range dst {
+			if EuclideanDistance(nodes[selectedID].Vector, vector) < distanceToCenter {
+				continue nextCandidate
+			}
+		}
+		dst = append(dst, id)
+		if len(dst) == limit {
+			break
+		}
+	}
+	return dst
 }
 
 func itoa(n int) string {
