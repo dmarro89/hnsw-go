@@ -136,3 +136,38 @@ func containsInt(ids []int, target int) bool {
 	}
 	return false
 }
+
+func TestBuildParallelSelectsDiverseNeighbors(t *testing.T) {
+	vectors := [][]float32{{1, 0}, {2, 0}, {-3, 0}, {0, 0}}
+	for _, tc := range []struct {
+		name     string
+		distance func([]float32, []float32) float32
+		want     []int
+	}{
+		{"built-in L2", EuclideanDistance, []int{0, 2}},
+		{"custom distance", func(a, b []float32) float32 { return EuclideanDistance(a, b) }, []int{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := NewHNSW(Config{
+				M:              2,
+				Mmax:           4,
+				Mmax0:          4,
+				EfConstruction: 8,
+				MaxLevel:       4,
+				DistanceFunc:   tc.distance,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.RandFunc = func() float64 { return 0.9 }
+
+			if err := h.BuildParallel(vectors, BulkBuildConfig{Workers: 2, BatchSize: 2}); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.Nodes[len(vectors)-1].Neighbors[0]; !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("new node neighbors = %v, want %v", got, tc.want)
+			}
+			assertGraphInvariants(t, h)
+		})
+	}
+}
