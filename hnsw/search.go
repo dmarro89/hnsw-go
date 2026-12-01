@@ -9,9 +9,20 @@ import (
 var euclideanDistancePC = reflect.ValueOf(EuclideanDistance).Pointer()
 
 type searchContext struct {
-	visitStamp int
-	visitedIDs []int
+	visitStamp uint32
+	visitedIDs []uint32
 	heapPool   *structs.HeapPoolManager
+}
+
+// advanceVisitStamp reserves zero for unvisited nodes. Clear stale marks before
+// reusing a stamp after it wraps.
+func advanceVisitStamp(stamp uint32, visitedIDs []uint32) uint32 {
+	stamp++
+	if stamp == 0 {
+		clear(visitedIDs)
+		return 1
+	}
+	return stamp
 }
 
 func newSearchContext(initialVisited int) *searchContext {
@@ -19,7 +30,7 @@ func newSearchContext(initialVisited int) *searchContext {
 		initialVisited = 1
 	}
 	return &searchContext{
-		visitedIDs: make([]int, initialVisited),
+		visitedIDs: make([]uint32, initialVisited),
 		heapPool:   structs.NewHeapPoolManager(),
 	}
 }
@@ -31,7 +42,7 @@ func (h *HNSW) acquireSearchContext(initialVisited int) *searchContext {
 	if pooled := h.searchContextPool.Get(); pooled != nil {
 		ctx := pooled.(*searchContext)
 		if len(ctx.visitedIDs) < initialVisited {
-			ctx.visitedIDs = make([]int, initialVisited)
+			ctx.visitedIDs = make([]uint32, initialVisited)
 			ctx.visitStamp = 0
 		}
 		return ctx
@@ -84,8 +95,8 @@ func (h *HNSW) searchLayerWithEntriesBuffer(query []float32, entryIDs []int, ef,
 }
 
 func searchLayerWithEntriesBufferContext(ctx *searchContext, nodes []*structs.Node, distance func([]float32, []float32) float32, query []float32, entryIDs []int, ef, level int, dst []int) []int {
-	ctx.visitStamp++
-	visitStamp := ctx.visitStamp
+	visitStamp := advanceVisitStamp(ctx.visitStamp, ctx.visitedIDs)
+	ctx.visitStamp = visitStamp
 
 	pool := ctx.heapPool
 	if pool == nil {
@@ -105,7 +116,7 @@ func searchLayerWithEntriesBufferContext(ctx *searchContext, nodes []*structs.No
 		}
 		if entryID >= len(visitedIDs) {
 			newSize := max(entryID*2, entryID+1)
-			newVisited := make([]int, newSize)
+			newVisited := make([]uint32, newSize)
 			copy(newVisited, visitedIDs)
 			visitedIDs = newVisited
 		}
@@ -145,7 +156,7 @@ func searchLayerWithEntriesBufferContext(ctx *searchContext, nodes []*structs.No
 			}
 			if neighborID >= len(visitedIDs) {
 				newSize := max(neighborID*2, neighborID+1)
-				newVisited := make([]int, newSize)
+				newVisited := make([]uint32, newSize)
 				copy(newVisited, visitedIDs)
 				visitedIDs = newVisited
 			}

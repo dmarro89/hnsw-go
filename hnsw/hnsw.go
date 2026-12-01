@@ -52,10 +52,10 @@ type HNSW struct {
 	mutex sync.RWMutex
 
 	// Versioning counter for faster visited node check during construction.
-	visitStamp int
+	visitStamp uint32
 
 	// Pre-allocated array for tracking visited nodes during construction.
-	visitedIDs []int
+	visitedIDs []uint32
 
 	// heapPool reuses temporary heaps during construction.
 	heapPool *structs.HeapPoolManager
@@ -121,7 +121,7 @@ func NewHNSW(cfg Config) (*HNSW, error) {
 		DistanceFunc:      cfg.DistanceFunc,
 		RandFunc:          rand.Float64,
 		visitStamp:        0,
-		visitedIDs:        make([]int, cfg.EfConstruction),
+		visitedIDs:        make([]uint32, cfg.EfConstruction),
 		heapPool:          structs.NewHeapPoolManager(),
 		scratchCandidates: make([]int, 0, max(cfg.Mmax, cfg.Mmax0)),
 		scratchDistances:  make([]float32, 0, max(cfg.Mmax, cfg.Mmax0)),
@@ -181,7 +181,7 @@ func (h *HNSW) markVisited(id int) bool {
 	// Exppand the visitedIDs slice if necessary
 	if id >= len(h.visitedIDs) {
 		newSize := id * 2
-		newVisited := make([]int, newSize)
+		newVisited := make([]uint32, newSize)
 		copy(newVisited, h.visitedIDs)
 		h.visitedIDs = newVisited
 	}
@@ -258,7 +258,7 @@ func (h *HNSW) ensureVisitedCapacity(maxID int) {
 		return
 	}
 	newSize := max(maxID+1, len(h.visitedIDs)*2)
-	newVisited := make([]int, newSize)
+	newVisited := make([]uint32, newSize)
 	copy(newVisited, h.visitedIDs)
 	h.visitedIDs = newVisited
 }
